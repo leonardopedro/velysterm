@@ -753,6 +753,57 @@ mod tests {
         assert_eq!(keys, ["f0"]);
     }
 
+    /// A figure's caption must not be orphaned onto the next page.
+    ///
+    /// Typst breaks between blocks by default, and the caption is ordinary
+    /// prose after the figure block. On a page with room for the figure but
+    /// not the caption, that split the two (seen in emthin's pad preview on
+    /// page 2). The figure block is `sticky`, which is Typst's mechanism for
+    /// keeping a block with the content that follows it.
+    #[test]
+    fn a_figure_stays_with_its_caption_across_a_page_break() {
+        let spec = mathed_core::figures::FigureSpec {
+            w: 280,
+            h: 80,
+            id: None,
+            launch: None,
+        };
+        let figure = mathed_core::figures::figure_markup(&spec, "f0");
+        let caption = "CAPTIONSTAYSWITHFIGURE";
+        // 180pt of content: leave 75pt above the figure, then an 80pt figure
+        // (plus its default block spacing) fits, but the caption line does not.
+        // Without stickiness the figure stays and the caption starts page 2.
+        let markup = format!(
+            "{THEME_PRELUDE}#set page(width: 320pt, height: 200pt, margin: 10pt)\n\
+             #v(75pt, weak: false)\n{figure}\n{caption}\n"
+        );
+        let world = MiniWorld::new(markup);
+        let doc = typst::compile::<typst_layout::PagedDocument>(&world)
+            .output
+            .expect("lay out");
+        let pages = doc.pages();
+        let figure_page = pages
+            .iter()
+            .position(|p| !mathed_core::figures::figures_in_frame(&p.frame).is_empty())
+            .expect("the figure is somewhere");
+        let caption_page = pages
+            .iter()
+            .position(|p| frame_contains_text(&p.frame, caption))
+            .expect("the caption is somewhere");
+        assert_eq!(
+            figure_page, caption_page,
+            "figure on page {figure_page}, caption on page {caption_page}"
+        );
+    }
+
+    fn frame_contains_text(frame: &Frame, needle: &str) -> bool {
+        frame.items().any(|(_, item)| match item {
+            typst::layout::FrameItem::Text(text) => text.text.contains(needle),
+            typst::layout::FrameItem::Group(group) => frame_contains_text(&group.frame, needle),
+            _ => false,
+        })
+    }
+
     #[test]
     fn paged_layout_reports_figures_per_page() {
         let pages = layout_doc_paged(FIGURE_DOC, &TransformOptions::default()).expect("pages");

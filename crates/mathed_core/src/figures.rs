@@ -256,6 +256,11 @@ pub fn figure_alt_key(alt: &str) -> Option<&str> {
 /// size. Raw trusted markup (never escaped), matching the
 /// `template_splices` contract.
 ///
+/// `sticky: true` keeps the figure with the caption that follows it.
+/// Without it Typst may break between the figure block and the first
+/// line of caption prose, which on a page with room for the figure but
+/// not the caption leaves an orphaned caption on the next page.
+///
 /// `fit: "stretch"` is load-bearing, not cosmetic: typst's default
 /// `fit` is `"cover"`, which preserves the source image's aspect
 /// ratio and only *clips* the overflow (typst-layout's
@@ -268,7 +273,7 @@ pub fn figure_alt_key(alt: &str) -> Option<&str> {
 /// crop.
 pub fn figure_markup(spec: &FigureSpec, key: &str) -> String {
     format!(
-        "#block(breakable: false, inset: 0pt)[#image(\"{}\", alt: \"{}\", \
+        "#block(breakable: false, sticky: true, inset: 0pt)[#image(\"{}\", alt: \"{}\", \
          fit: \"stretch\", width: {}pt, height: {}pt)]",
         figure_url(key),
         figure_alt(key),

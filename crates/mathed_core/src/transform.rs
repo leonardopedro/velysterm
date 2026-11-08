@@ -2847,8 +2847,9 @@ mod tests {
         let text = "#1 Terminal demo #2 \\app(#1, #2, 640, 400)";
         let out = render(text, &TransformOptions::default());
         assert!(
-            out.text
-                .contains("#block(breakable: false, inset: 0pt)[#image(\"app:fig/f0\""),
+            out.text.contains(
+                "#block(breakable: false, sticky: true, inset: 0pt)[#image(\"app:fig/f0\""
+            ),
             "figure placeholder spliced: {}",
             out.text
         );
