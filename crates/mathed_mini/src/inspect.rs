@@ -39,7 +39,9 @@ use mathed_core::semantics::SemanticIndex;
 use mathed_core::transform::{TransformOptions, to_render_text};
 use serde_json::json;
 
-use crate::render::{RenderError, THEME_PRELUDE, doc_to_render_with};
+use crate::render::{
+    DEFAULT_TEXT_SIZE_PT, RenderError, doc_to_render_with, theme_prelude,
+};
 use crate::world::MiniWorld;
 
 /// One `\app` figure as the agent loop sees it: the document-side
@@ -148,7 +150,7 @@ fn line_of(text: &str, offset: usize) -> usize {
 /// deleted every figure".
 pub fn doc_geometry(doc_text: &str) -> Result<DocGeometry, RenderError> {
     let render = doc_to_render_with(doc_text, &Default::default());
-    let markup = format!("{THEME_PRELUDE}{}", render.text);
+    let markup = format!("{}{}", theme_prelude(DEFAULT_TEXT_SIZE_PT), render.text);
     let world = MiniWorld::new(markup);
     let warned = typst::compile::<typst_layout::PagedDocument>(&world);
     let doc = warned.output.map_err(|_| RenderError::Eval)?;

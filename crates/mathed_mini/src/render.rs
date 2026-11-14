@@ -289,18 +289,44 @@ pub fn layout_doc_paged_scaled(
     opts: &TransformOptions,
     scale: f32,
 ) -> Result<Vec<PageLayout>, RenderError> {
-    layout_doc_paged_inner(doc_text, opts, scale)
+    layout_doc_paged_inner(doc_text, opts, scale, DEFAULT_TEXT_SIZE_PT)
 }
 
-/// The paged pipeline, with the scale threaded through.
+/// Like [`layout_doc_paged`], but lay the document out at
+/// `text_size_pt` instead of [`DEFAULT_TEXT_SIZE_PT`].
+///
+/// This is a reading-size control, not a raster zoom. Typst reflows the
+/// text at the requested size, so bigger text uses more lines and can
+/// push later content onto new pages; the page itself keeps its size.
+/// A frontend that wants a magnified *view* of unchanged pagination
+/// should use [`layout_doc_paged_scaled`] instead.
+///
+/// Non-finite or non-positive sizes return [`RenderError::Layout`]
+/// rather than silently laying out at a size the caller did not ask
+/// for.
+pub fn layout_doc_paged_with_text_size(
+    doc_text: &str,
+    opts: &TransformOptions,
+    text_size_pt: f32,
+) -> Result<Vec<PageLayout>, RenderError> {
+    if !text_size_pt.is_finite() || text_size_pt <= 0.0 {
+        return Err(RenderError::Layout);
+    }
+    layout_doc_paged_inner(doc_text, opts, 1.0, text_size_pt)
+}
+
+/// The paged pipeline, with the raster scale and text size threaded
+/// through.
 fn layout_doc_paged_inner(
     doc_text: &str,
     opts: &TransformOptions,
     scale: f32,
+    text_size_pt: f32,
 ) -> Result<Vec<PageLayout>, RenderError> {
     COMPILE_PASSES.fetch_add(1, Ordering::Relaxed);
     let render = doc_to_render_with(doc_text, opts);
-    let markup = format!("{THEME_PRELUDE}{}", render.text);
+    let prelude = theme_prelude(text_size_pt);
+    let markup = format!("{prelude}{}", render.text);
     let world = MiniWorld::new(markup);
     let warned = typst::compile::<typst_layout::PagedDocument>(&world);
     let doc = warned.output.map_err(|_| RenderError::Eval)?;
@@ -311,7 +337,7 @@ fn layout_doc_paged_inner(
                 &page.frame,
                 world.main_source(),
                 &render.map,
-                THEME_PRELUDE.len(),
+                prelude.len(),
             );
             let figures = mathed_core::figures::figures_in_frame(&page.frame);
             let image = rasterize_at(&page.frame, scale)?;
@@ -427,9 +453,23 @@ pub fn layout_doc_with(
 /// font is the fix that actually matches that design, not just a
 /// per-glyph patch: every character (not just same-glyph pairs) gets
 /// the same advance.
-pub(crate) const THEME_PRELUDE: &str = "#set text(fill: white, size: 17pt, \
-    font: \"DejaVu Sans Mono\", kerning: false, \
-    bottom-edge: \"descender\", ligatures: false)\n";
+/// The document's default text size, in points. Every layout entry
+/// point that does not name a size uses this.
+pub const DEFAULT_TEXT_SIZE_PT: f32 = 17.0;
+
+/// The theme prologue for a document laid out at `text_size_pt`.
+///
+/// The size is part of the prologue (not a later `#set` rule) because
+/// it must also scale the page's leading and paragraph spacing; a
+/// frontend that wants a larger reading size re-runs layout with a
+/// bigger value rather than magnifying an already-rasterized page.
+pub(crate) fn theme_prelude(text_size_pt: f32) -> String {
+    format!(
+        "#set text(fill: white, size: {text_size_pt}pt, \
+         font: \"DejaVu Sans Mono\", kerning: false, \
+         bottom-edge: \"descender\", ligatures: false)\n"
+    )
+}
 
 fn layout_doc_inner(
     doc_text: &str,
@@ -437,14 +477,15 @@ fn layout_doc_inner(
     opts: &TransformOptions,
 ) -> Result<DocLayout, RenderError> {
     let render = doc_to_render_with(doc_text, opts);
-    let markup = format!("{THEME_PRELUDE}{}", render.text);
+    let prelude = theme_prelude(DEFAULT_TEXT_SIZE_PT);
+    let markup = format!("{prelude}{}", render.text);
     let world = MiniWorld::new(markup);
     let frame = layout_world(&world, width_pt)?;
     let glyphs = build_glyph_index(
         &frame,
         world.main_source(),
         &render.map,
-        THEME_PRELUDE.len(),
+        prelude.len(),
     );
     let figures = mathed_core::figures::figures_in_frame(&frame);
     let image = rasterize(&frame)?;
@@ -482,14 +523,15 @@ pub fn layout_block(
         block.range.clone(),
         opts,
     );
-    let markup = format!("{THEME_PRELUDE}{}", render.text);
+    let prelude = theme_prelude(DEFAULT_TEXT_SIZE_PT);
+    let markup = format!("{prelude}{}", render.text);
     let world = MiniWorld::new(markup);
     let frame = layout_world(&world, width_pt)?;
     let glyphs = build_glyph_index(
         &frame,
         world.main_source(),
         &render.map,
-        THEME_PRELUDE.len(),
+        prelude.len(),
     );
     let figures = mathed_core::figures::figures_in_frame(&frame);
     let image = rasterize(&frame)?;
@@ -506,7 +548,7 @@ pub fn layout_block(
 /// Lay out the results-panel footer markup as its own `DocLayout` (no
 /// glyph-index caret mapping needed — the footer is display-only).
 pub fn layout_footer(footer_markup: &str, width_pt: f64) -> Result<DocLayout, RenderError> {
-    let markup = format!("{THEME_PRELUDE}{footer_markup}");
+    let markup = format!("{}{footer_markup}", theme_prelude(DEFAULT_TEXT_SIZE_PT));
     let world = MiniWorld::new(markup);
     let frame = layout_world(&world, width_pt)?;
     let image = rasterize(&frame)?;
@@ -544,7 +586,10 @@ pub fn clamp_reveal_to_block(
 /// interpreted as Typst markup.
 pub fn render_preedit(text: &str, width_pt: f64) -> Result<RgbaImage, RenderError> {
     let escaped = escape_for_typst_text(text);
-    render_markup(&format!("{THEME_PRELUDE}#underline[{escaped}]"), width_pt)
+    render_markup(
+        &format!("{}#underline[{escaped}]", theme_prelude(DEFAULT_TEXT_SIZE_PT)),
+        width_pt,
+    )
 }
 
 /// Escape the handful of characters Typst markup treats specially so
@@ -587,7 +632,10 @@ pub fn render_block_range(
     };
     let render =
         mathed_core::transform::to_render_text_range(doc_text, scan, segments, range, &opts);
-    render_markup(&format!("{THEME_PRELUDE}{}", render.text), width_pt)
+    render_markup(
+        &format!("{}{}", theme_prelude(DEFAULT_TEXT_SIZE_PT), render.text),
+        width_pt,
+    )
 }
 
 #[cfg(test)]
@@ -651,6 +699,66 @@ mod tests {
                 pages[0].width, nominal[0].width,
                 "scale {bad} means 1.0, not a broken page"
             );
+        }
+    }
+
+    // ── text size ────────────────────────────────────────────────────
+
+    #[test]
+    fn the_default_text_size_is_the_existing_layout() {
+        let doc = "= Text\n\nSome prose with $ x^2 $.\n";
+        let plain = layout_doc_paged(doc, &TransformOptions::default()).expect("plain");
+        let sized = layout_doc_paged_with_text_size(
+            doc,
+            &TransformOptions::default(),
+            DEFAULT_TEXT_SIZE_PT,
+        )
+        .expect("sized");
+        assert_eq!(plain.len(), sized.len());
+        assert_eq!(plain[0].glyphs.entries.len(), sized[0].glyphs.entries.len());
+        assert_eq!(plain[0].width, sized[0].width);
+    }
+
+    #[test]
+    fn a_larger_text_size_makes_a_taller_line_and_can_add_pages() {
+        let doc = "reading size changes the flow of every line and page here\n".repeat(30);
+        let small = layout_doc_paged_with_text_size(
+            doc.as_str(),
+            &TransformOptions::default(),
+            12.0,
+        )
+        .expect("12pt");
+        let large = layout_doc_paged_with_text_size(
+            doc.as_str(),
+            &TransformOptions::default(),
+            24.0,
+        )
+        .expect("24pt");
+        let line_height = |pages: &[PageLayout]| {
+            let band = pages[0].glyphs.bands.first().expect("a line band");
+            band.bottom - band.top
+        };
+        assert!(
+            line_height(&large) > line_height(&small) * 1.5,
+            "24pt lines must be substantially taller than 12pt: {} vs {}",
+            line_height(&large),
+            line_height(&small)
+        );
+        assert!(
+            large.len() >= small.len(),
+            "larger text must not paginate shorter: {} pages at 12pt, {} at 24pt",
+            small.len(),
+            large.len()
+        );
+    }
+
+    #[test]
+    fn a_nonsense_text_size_is_an_error_not_a_silent_default() {
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(matches!(
+                layout_doc_paged_with_text_size("hi", &TransformOptions::default(), bad),
+                Err(RenderError::Layout)
+            ));
         }
     }
 
@@ -774,8 +882,9 @@ mod tests {
         // (plus its default block spacing) fits, but the caption line does not.
         // Without stickiness the figure stays and the caption starts page 2.
         let markup = format!(
-            "{THEME_PRELUDE}#set page(width: 320pt, height: 200pt, margin: 10pt)\n\
-             #v(75pt, weak: false)\n{figure}\n{caption}\n"
+            "{}#set page(width: 320pt, height: 200pt, margin: 10pt)\n\
+             #v(75pt, weak: false)\n{figure}\n{caption}\n",
+            theme_prelude(DEFAULT_TEXT_SIZE_PT)
         );
         let world = MiniWorld::new(markup);
         let doc = typst::compile::<typst_layout::PagedDocument>(&world)
