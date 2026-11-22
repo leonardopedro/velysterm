@@ -69,6 +69,28 @@ impl SearchState {
     }
 }
 
+/// Search only inside `range`, keeping the same smart-case literal rules as
+/// [`find_matches`]. The range is clamped to UTF-8 character boundaries and
+/// matches never cross its endpoints.
+pub fn find_matches_in(text: &str, query: &str, mut range: Range<usize>) -> Vec<Range<usize>> {
+    range.start = floor_char_boundary(text, range.start.min(text.len()));
+    range.end = floor_char_boundary(text, range.end.min(text.len())).max(range.start);
+    if range.is_empty() {
+        return Vec::new();
+    }
+    find_matches(&text[range.clone()], query)
+        .into_iter()
+        .map(|match_range| range.start + match_range.start..range.start + match_range.end)
+        .collect()
+}
+
+fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
 pub fn find_matches(text: &str, query: &str) -> Vec<Range<usize>> {
     if query.is_empty() {
         return vec![];
@@ -148,6 +170,24 @@ fn find_case_insensitive_range(text: &str, query: &str) -> Option<Range<usize>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[test]
+    fn test_range_limited_search_does_not_cross_the_range() {
+        let text = "alpha beta alpha";
+        assert_eq!(find_matches_in(text, "alpha", 6..16), vec![11..16]);
+        assert_eq!(find_matches_in(text, "beta", 0..10), vec![6..10]);
+        assert!(find_matches_in(text, "alpha", 6..11).is_empty());
+    }
+
+    fn test_range_limited_search_clamps_to_char_boundaries() {
+        let text = "👋 Alpha";
+        assert_eq!(find_matches_in(text, "Alpha", 1..8), vec![3..8]);
+        assert_eq!(
+            find_matches_in(text, "Alpha", 8..99),
+            Vec::<Range<usize>>::new()
+        );
+    }
 
     #[test]
     fn test_case_sensitivity() {

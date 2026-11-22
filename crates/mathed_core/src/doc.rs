@@ -16,6 +16,7 @@
 
 use std::ops::Range;
 
+use loro::cursor::{Cursor, Side};
 use loro::{ExpandType, ExportMode, LoroDoc, LoroText, StyleConfig, UndoManager};
 
 /// One contiguous text replacement, expressed against the *pre-edit*
@@ -50,9 +51,26 @@ pub enum DocError {
     BadSnapshot(String),
     #[error("loro error: {0}")]
     Loro(String),
+    #[error("invalid version token: {0}")]
+    BadVersion(String),
 }
 
 const TEXT_ID: &str = "source";
+
+/// A stable Loro position in this document, encoded for persistence and
+/// transport.
+///
+/// `fallback` is the UTF-8 byte offset at capture time, used only when the
+/// cursor cannot be resolved (for example an unreadable history block). Callers
+/// that persist an anchor also store the document identity and reject it for
+/// another document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocAnchor {
+    pub encoded: Vec<u8>,
+    /// -1 keeps the position before an insertion at the anchor, 1 after it.
+    pub side: i32,
+    pub fallback: usize,
+}
 
 pub struct MathDoc {
     pub(crate) doc: LoroDoc,
@@ -126,6 +144,51 @@ impl MathDoc {
 
     pub fn len(&self) -> usize {
         self.mirror.len()
+    }
+
+    /// Capture a stable Loro cursor at a UTF-8 byte offset.
+    ///
+    /// Loro indexes text by Unicode scalar value, while mathed's public
+    /// positions are UTF-8 bytes; the conversion happens here so callers never
+    /// build a second position mapper. Offsets on a non-char boundary snap back
+    /// to the containing code point's start.
+    pub fn create_anchor(&self, byte: usize, side: i32) -> Option<DocAnchor> {
+        let byte = self.snap_char_start(byte.min(self.mirror.len()));
+        let unicode = self.mirror[..byte].chars().count();
+        let side = Side::from_i32(side.clamp(-1, 1))?;
+        let cursor = self.text.get_cursor(unicode, side)?;
+        Some(DocAnchor {
+            encoded: cursor.encode(),
+            side: side.to_i32(),
+            fallback: byte,
+        })
+    }
+
+    /// Resolve an encoded cursor against the current text.
+    ///
+    /// A deleted target resolves to Loro's biased neighbour. If the cursor is
+    /// invalid, unreadable, or belongs to another document, `fallback` clamps to
+    /// a UTF-8 char boundary and is returned.
+    pub fn resolve_anchor(&self, encoded: &[u8], fallback: usize) -> usize {
+        let fallback = self.snap_char_start(fallback.min(self.mirror.len()));
+        let Ok(cursor) = Cursor::decode(encoded) else {
+            return fallback;
+        };
+        let Ok(position) = self.doc.get_cursor_pos(&cursor) else {
+            return fallback;
+        };
+        self.mirror
+            .char_indices()
+            .nth(position.current.pos)
+            .map(|(byte, _)| byte)
+            .unwrap_or(self.mirror.len())
+    }
+
+    fn snap_char_start(&self, mut byte: usize) -> usize {
+        while byte > 0 && !self.mirror.is_char_boundary(byte) {
+            byte -= 1;
+        }
+        byte
     }
 
     pub fn is_empty(&self) -> bool {
@@ -378,6 +441,40 @@ fn byte_to_unicode_range(text: &str, range: Range<usize>) -> Range<usize> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn anchors_follow_edits_and_survive_a_snapshot() {
+        let mut d = MathDoc::with_text("hello 👋 world");
+        let at = d.text().find("world").unwrap();
+        let anchor = d.create_anchor(at, -1).expect("cursor at a char boundary");
+        d.insert(0, "> inserted 👋\n");
+        let shifted = d.text().find("world").unwrap();
+        assert_eq!(d.resolve_anchor(&anchor.encoded, anchor.fallback), shifted);
+
+        let restored = MathDoc::from_snapshot(&d.snapshot()).unwrap();
+        assert_eq!(
+            restored.resolve_anchor(&anchor.encoded, anchor.fallback),
+            shifted,
+            "an encoded cursor resolves against an imported snapshot"
+        );
+
+        let before = MathDoc::with_text("ABC");
+        let cursor = before.create_anchor(1, -1).unwrap();
+        let mut later = before;
+        later.insert(1, "X");
+        assert_eq!(
+            later.resolve_anchor(&cursor.encoded, cursor.fallback),
+            2,
+            "left affinity stays before the insertion at the anchor"
+        );
+    }
+
+    #[test]
+    fn unresolved_anchors_clamp_the_fallback_to_a_char_boundary() {
+        let d = MathDoc::with_text("a👋b");
+        assert_eq!(d.resolve_anchor(b"not a cursor", 2), 1);
+        assert_eq!(d.resolve_anchor(b"not a cursor", usize::MAX), 6);
+    }
 
     #[test]
     fn insert_delete_roundtrip() {

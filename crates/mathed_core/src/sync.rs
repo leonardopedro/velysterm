@@ -18,15 +18,51 @@ use std::sync::{Arc, RwLock};
 
 use crate::doc::MathDoc;
 use loro::awareness::EphemeralStore;
-use loro::{ExportMode, LoroMapValue, LoroValue};
+use loro::{ExportMode, LoroMapValue, LoroValue, VersionVector};
 
 impl MathDoc {
-    /// Export all operations since the last export as a compact
-    /// binary patch suitable for network transport.
+    /// Export every operation in the document as a compact binary
+    /// patch suitable for network transport.
+    ///
+    /// This is a full update set, not a delta since the previous
+    /// export. For reconnect and late-join protocols use
+    /// [`Self::export_delta_since`] with a version token from
+    /// [`Self::version_vector`].
     pub fn export_delta(&self) -> Vec<u8> {
         self.doc
             .export(ExportMode::all_updates())
             .expect("delta export cannot fail")
+    }
+
+    /// Encode the document's current oplog version as an opaque,
+    /// transport-safe token.
+    ///
+    /// A peer sends this in its handshake or heartbeat; the other
+    /// side answers with [`Self::export_delta_since`], so only the
+    /// operations the peer has not seen cross the wire. The token is
+    /// deliberately opaque: callers should not parse or compare it.
+    pub fn version_vector(&self) -> Vec<u8> {
+        self.doc.oplog_vv().encode()
+    }
+
+    /// Export the operations added since `version`, where `version`
+    /// is a token returned by [`Self::version_vector`].
+    ///
+    /// An empty token means "from the beginning" and exports the
+    /// full update set, which is what a newly connected peer sends.
+    /// A malformed token is rejected rather than silently treated as
+    /// an empty one: a corrupt handshake must not turn into a full
+    /// history replay.
+    pub fn export_delta_since(&self, version: &[u8]) -> Result<Vec<u8>, crate::doc::DocError> {
+        let from = if version.is_empty() {
+            VersionVector::default()
+        } else {
+            VersionVector::decode(version)
+                .map_err(|e| crate::doc::DocError::BadVersion(e.to_string()))?
+        };
+        self.doc
+            .export(ExportMode::updates(&from))
+            .map_err(|e| crate::doc::DocError::Loro(e.to_string()))
     }
 
     /// Import a remote delta patch, merging concurrent operations.
@@ -330,6 +366,63 @@ mod tests {
         let text = doc_a.text();
         assert!(text.contains("A suffix"), "text: {text}");
         assert!(text.contains("B suffix"), "text: {text}");
+    }
+
+    #[test]
+    fn late_joiner_receives_only_missing_operations() {
+        let source = MathDoc::with_text("shared base");
+        let mut late = MathDoc::new();
+
+        // A new peer starts with an empty version token and asks the
+        // source for everything it has.
+        let all = source
+            .export_delta_since(&late.version_vector())
+            .expect("empty version token");
+        late.import_delta(&all).unwrap();
+        assert_eq!(late.text(), source.text());
+
+        // Once caught up, the same exchange carries no operations. Loro
+        // still emits a small update envelope, so assert on the effect
+        // rather than on an empty byte string.
+        let caught_up = late.version_vector();
+        let no_ops = source
+            .export_delta_since(&caught_up)
+            .expect("caught-up version token");
+        let before = late.text().to_string();
+        late.import_delta(&no_ops).unwrap();
+        assert_eq!(late.text(), before);
+    }
+
+    #[test]
+    fn offline_peer_reconnects_with_version_deltas() {
+        let mut a = MathDoc::with_text("base");
+        let snapshot = a.snapshot();
+        let mut b = MathDoc::from_snapshot(&snapshot).unwrap();
+
+        // Both edit while disconnected, each remembering what the
+        // other had already seen.
+        let a_seen_by_b = a.version_vector();
+        let b_seen_by_a = b.version_vector();
+        a.insert(a.text().len(), " + A");
+        b.insert(b.text().len(), " + B");
+
+        let from_a = a.export_delta_since(&b_seen_by_a).expect("a version token");
+        let from_b = b.export_delta_since(&a_seen_by_b).expect("b version token");
+        b.import_delta(&from_a).unwrap();
+        a.import_delta(&from_b).unwrap();
+
+        assert_eq!(a.text(), b.text());
+        assert!(a.text().contains("+ A"), "text: {}", a.text());
+        assert!(a.text().contains("+ B"), "text: {}", a.text());
+    }
+
+    #[test]
+    fn malformed_version_token_is_rejected() {
+        let doc = MathDoc::with_text("content");
+        let err = doc
+            .export_delta_since(b"not a version vector")
+            .expect_err("garbage must not be treated as empty");
+        assert!(matches!(err, crate::doc::DocError::BadVersion(_)));
     }
 
     #[test]

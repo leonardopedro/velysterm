@@ -3,14 +3,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use imaging::RgbaImage;
 use imaging::peniko::kurbo::Affine;
 use imaging::record::Scene;
+use imaging::RgbaImage;
 use imaging_vello_cpu::VelloCpuRenderer;
 use mathed_core::figures::FigureRect;
-use mathed_core::glyphs::{GlyphIndex, build_glyph_index};
+use mathed_core::glyphs::{build_glyph_index, GlyphIndex};
 use mathed_core::markers::{resolve_segments, scan};
-use mathed_core::transform::{RenderOutput, TransformOptions, to_render_text};
+use mathed_core::transform::{to_render_text, OffsetMap, RenderOutput, TransformOptions};
 use typst::layout::{Abs, Axes, Frame, Region, Size};
 
 use crate::world::MiniWorld;
@@ -150,6 +150,110 @@ pub struct PageLayout {
     pub width: u32,
     /// Image height in pixels.
     pub height: u32,
+}
+
+impl PageLayout {
+    /// Drop the raster while keeping page size, glyphs and figures. Used by a
+    /// frontend that retains a compiled document but bounds how many pages
+    /// have pixels resident.
+    pub fn release_raster(&mut self) {
+        self.image = RgbaImage {
+            width: 1,
+            height: 1,
+            data: vec![0; 4],
+        };
+    }
+}
+
+/// A compiled paged document retained for lazy materialization.
+///
+/// Compilation and glyph/figure extraction happen once. A frontend can then
+/// rasterize only the page it displays; page metadata and source mapping for
+/// every page stay available without offscreen pixels.
+pub struct RetainedPaged {
+    world: MiniWorld,
+    document: typst_layout::PagedDocument,
+    map: OffsetMap,
+    theme_len: usize,
+}
+
+impl RetainedPaged {
+    /// Compile the document once and retain its Typst frames.
+    pub fn compile(
+        doc_text: &str,
+        opts: &TransformOptions,
+        text_size_pt: f32,
+    ) -> Result<Self, RenderError> {
+        if !text_size_pt.is_finite() || text_size_pt <= 0.0 {
+            return Err(RenderError::Layout);
+        }
+        COMPILE_PASSES.fetch_add(1, Ordering::Relaxed);
+        let render = doc_to_render_with(doc_text, opts);
+        let prelude = theme_prelude(text_size_pt);
+        let world = MiniWorld::new(format!("{prelude}{}", render.text));
+        let warned = typst::compile::<typst_layout::PagedDocument>(&world);
+        let document = warned.output.map_err(|_| RenderError::Eval)?;
+        Ok(Self {
+            world,
+            document,
+            map: render.map,
+            theme_len: prelude.len(),
+        })
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.document.pages().len()
+    }
+
+    /// Every page's size, glyphs and figures, with no page rasterized.
+    pub fn skeleton(&self) -> Vec<PageLayout> {
+        self.document
+            .pages()
+            .iter()
+            .map(|page| {
+                let glyphs = build_glyph_index(
+                    &page.frame,
+                    self.world.main_source(),
+                    &self.map,
+                    self.theme_len,
+                );
+                let figures = mathed_core::figures::figures_in_frame(&page.frame);
+                let size = page.frame.size();
+                PageLayout {
+                    image: RgbaImage {
+                        width: 1,
+                        height: 1,
+                        data: vec![0; 4],
+                    },
+                    glyphs,
+                    figures,
+                    width: size.x.to_pt().ceil().max(1.0) as u32,
+                    height: size.y.to_pt().ceil().max(1.0) as u32,
+                }
+            })
+            .collect()
+    }
+
+    /// Materialize one page from the retained frames.
+    pub fn page(&self, page: usize, scale: f32) -> Result<PageLayout, RenderError> {
+        let frame = &self
+            .document
+            .pages()
+            .get(page)
+            .ok_or(RenderError::Layout)?
+            .frame;
+        let glyphs = build_glyph_index(frame, self.world.main_source(), &self.map, self.theme_len);
+        let figures = mathed_core::figures::figures_in_frame(frame);
+        let image = rasterize_at(frame, scale)?;
+        let (width, height) = (image.width, image.height);
+        Ok(PageLayout {
+            image,
+            glyphs,
+            figures,
+            width,
+            height,
+        })
+    }
 }
 
 /// Lay out the world's current document into a Typst [`Frame`] at
@@ -333,12 +437,8 @@ fn layout_doc_paged_inner(
     doc.pages()
         .iter()
         .map(|page| {
-            let glyphs = build_glyph_index(
-                &page.frame,
-                world.main_source(),
-                &render.map,
-                prelude.len(),
-            );
+            let glyphs =
+                build_glyph_index(&page.frame, world.main_source(), &render.map, prelude.len());
             let figures = mathed_core::figures::figures_in_frame(&page.frame);
             let image = rasterize_at(&page.frame, scale)?;
             let (width, height) = (image.width, image.height);
@@ -463,7 +563,7 @@ pub const DEFAULT_TEXT_SIZE_PT: f32 = 17.0;
 /// it must also scale the page's leading and paragraph spacing; a
 /// frontend that wants a larger reading size re-runs layout with a
 /// bigger value rather than magnifying an already-rasterized page.
-pub(crate) fn theme_prelude(text_size_pt: f32) -> String {
+pub fn theme_prelude(text_size_pt: f32) -> String {
     format!(
         "#set text(fill: white, size: {text_size_pt}pt, \
          font: \"DejaVu Sans Mono\", kerning: false, \
@@ -481,12 +581,7 @@ fn layout_doc_inner(
     let markup = format!("{prelude}{}", render.text);
     let world = MiniWorld::new(markup);
     let frame = layout_world(&world, width_pt)?;
-    let glyphs = build_glyph_index(
-        &frame,
-        world.main_source(),
-        &render.map,
-        prelude.len(),
-    );
+    let glyphs = build_glyph_index(&frame, world.main_source(), &render.map, prelude.len());
     let figures = mathed_core::figures::figures_in_frame(&frame);
     let image = rasterize(&frame)?;
     let (width, height) = (image.width, image.height);
@@ -527,12 +622,7 @@ pub fn layout_block(
     let markup = format!("{prelude}{}", render.text);
     let world = MiniWorld::new(markup);
     let frame = layout_world(&world, width_pt)?;
-    let glyphs = build_glyph_index(
-        &frame,
-        world.main_source(),
-        &render.map,
-        prelude.len(),
-    );
+    let glyphs = build_glyph_index(&frame, world.main_source(), &render.map, prelude.len());
     let figures = mathed_core::figures::figures_in_frame(&frame);
     let image = rasterize(&frame)?;
     let (width, height) = (image.width, image.height);
@@ -587,7 +677,10 @@ pub fn clamp_reveal_to_block(
 pub fn render_preedit(text: &str, width_pt: f64) -> Result<RgbaImage, RenderError> {
     let escaped = escape_for_typst_text(text);
     render_markup(
-        &format!("{}#underline[{escaped}]", theme_prelude(DEFAULT_TEXT_SIZE_PT)),
+        &format!(
+            "{}#underline[{escaped}]",
+            theme_prelude(DEFAULT_TEXT_SIZE_PT)
+        ),
         width_pt,
     )
 }
@@ -722,18 +815,12 @@ mod tests {
     #[test]
     fn a_larger_text_size_makes_a_taller_line_and_can_add_pages() {
         let doc = "reading size changes the flow of every line and page here\n".repeat(30);
-        let small = layout_doc_paged_with_text_size(
-            doc.as_str(),
-            &TransformOptions::default(),
-            12.0,
-        )
-        .expect("12pt");
-        let large = layout_doc_paged_with_text_size(
-            doc.as_str(),
-            &TransformOptions::default(),
-            24.0,
-        )
-        .expect("24pt");
+        let small =
+            layout_doc_paged_with_text_size(doc.as_str(), &TransformOptions::default(), 12.0)
+                .expect("12pt");
+        let large =
+            layout_doc_paged_with_text_size(doc.as_str(), &TransformOptions::default(), 24.0)
+                .expect("24pt");
         let line_height = |pages: &[PageLayout]| {
             let band = pages[0].glyphs.bands.first().expect("a line band");
             band.bottom - band.top
@@ -875,6 +962,10 @@ mod tests {
             h: 80,
             id: None,
             launch: None,
+            dx: None,
+            dy: None,
+            terminal: None,
+            binding_error: None,
         };
         let figure = mathed_core::figures::figure_markup(&spec, "f0");
         let caption = "CAPTIONSTAYSWITHFIGURE";
@@ -902,6 +993,62 @@ mod tests {
         assert_eq!(
             figure_page, caption_page,
             "figure on page {figure_page}, caption on page {caption_page}"
+        );
+    }
+
+    #[test]
+    fn an_offset_figure_reports_a_rect_shifted_by_its_dx_dy() {
+        let base = mathed_core::figures::FigureSpec {
+            w: 80,
+            h: 40,
+            id: None,
+            launch: None,
+            dx: None,
+            dy: None,
+            terminal: None,
+            binding_error: None,
+        };
+        let markup = |spec: &mathed_core::figures::FigureSpec| {
+            format!(
+                "{}#set page(width: 320pt, height: 200pt, margin: 10pt)\n{}\n",
+                theme_prelude(DEFAULT_TEXT_SIZE_PT),
+                mathed_core::figures::figure_markup(spec, "f0")
+            )
+        };
+        let rect_of = |markup: String| {
+            let world = MiniWorld::new(markup);
+            let doc = typst::compile::<typst_layout::PagedDocument>(&world)
+                .output
+                .expect("lay out");
+            mathed_core::figures::figures_in_frame(&doc.pages().first().expect("a page").frame)
+                .into_iter()
+                .next()
+                .expect("one figure")
+                .rect
+        };
+        let at_flow = rect_of(markup(&base));
+        let shifted = mathed_core::figures::FigureSpec {
+            dx: Some(25.0),
+            dy: Some(16.0),
+            ..base.clone()
+        };
+        let at_offset = rect_of(markup(&shifted));
+        // The offset is baked into the recovered frame rect, so the
+        // compositor composites the app over the right place without ever
+        // storing a position in its own state.
+        assert_eq!((at_offset.x1 - at_offset.x0), (at_flow.x1 - at_flow.x0));
+        assert_eq!((at_offset.y1 - at_offset.y0), (at_flow.y1 - at_flow.y0));
+        assert!(
+            (at_offset.x0 - at_flow.x0 - 25.0).abs() < 0.01,
+            "dx not applied: flow {} vs offset {}",
+            at_flow.x0,
+            at_offset.x0
+        );
+        assert!(
+            (at_offset.y0 - at_flow.y0 - 16.0).abs() < 0.01,
+            "dy not applied: flow {} vs offset {}",
+            at_flow.y0,
+            at_offset.y0
         );
     }
 
@@ -965,5 +1112,122 @@ mod tests {
     fn paged_layout_of_a_document_without_figures_is_unaffected() {
         let pages = layout_doc_paged("plain prose\n", &TransformOptions::default()).expect("pages");
         assert!(pages.iter().all(|p| p.figures.is_empty()));
+    }
+
+    fn peak_rss_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix("VmHWM:")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .and_then(|value| value.parse().ok())
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    #[ignore = "performance measurement; run explicitly on the pinned host"]
+    fn measure_all_pages_peak_rss() {
+        let long = "lorem ipsum dolor sit amet consectetur adipiscing elit\n".repeat(1200);
+        let opts = TransformOptions::default();
+        let mut last = None;
+        for _ in 0..4 {
+            last = Some(
+                layout_doc_paged_with_text_size(&long, &opts, DEFAULT_TEXT_SIZE_PT)
+                    .expect("all pages"),
+            );
+        }
+        println!(
+            "all_pages peak_rss_kib={} pages={}",
+            peak_rss_kib(),
+            last.as_ref().unwrap().len()
+        );
+    }
+
+    #[test]
+    #[ignore = "performance measurement; run explicitly on the pinned host"]
+    fn measure_retained_peak_rss() {
+        let long = "lorem ipsum dolor sit amet consectetur adipiscing elit\n".repeat(1200);
+        let opts = TransformOptions::default();
+        let mut last = None;
+        for _ in 0..4 {
+            let doc = RetainedPaged::compile(&long, &opts, DEFAULT_TEXT_SIZE_PT).expect("compile");
+            let _ = doc.skeleton();
+            let _ = doc.page(0, 1.0).expect("visible page");
+            last = Some(doc.page_count());
+        }
+        println!(
+            "retained peak_rss_kib={} pages={}",
+            peak_rss_kib(),
+            last.unwrap()
+        );
+    }
+
+    #[test]
+    #[ignore = "performance measurement; run explicitly on the pinned host"]
+    fn measure_paged_work_all_pages_vs_visible_page() {
+        use std::time::Instant;
+        let long = "lorem ipsum dolor sit amet consectetur adipiscing elit\n".repeat(1200);
+        let opts = TransformOptions::default();
+        let mut all = Vec::new();
+        let mut retained_total = Vec::new();
+        let mut compile = Vec::new();
+        let mut glyphs = Vec::new();
+        let mut raster = Vec::new();
+        for _ in 0..12 {
+            let started = Instant::now();
+            let pages = layout_doc_paged_with_text_size(&long, &opts, DEFAULT_TEXT_SIZE_PT)
+                .expect("all pages");
+            all.push(started.elapsed().as_secs_f64() * 1000.0);
+            assert!(pages.len() > 1);
+
+            let started = Instant::now();
+            let doc = RetainedPaged::compile(&long, &opts, DEFAULT_TEXT_SIZE_PT).expect("compile");
+            compile.push(started.elapsed().as_secs_f64() * 1000.0);
+            let started = Instant::now();
+            let skeleton = doc.skeleton();
+            glyphs.push(started.elapsed().as_secs_f64() * 1000.0);
+            let started = Instant::now();
+            let _ = doc.page(0, 1.0).expect("visible page");
+            raster.push(started.elapsed().as_secs_f64() * 1000.0);
+            retained_total
+                .push(compile.last().unwrap() + glyphs.last().unwrap() + raster.last().unwrap());
+            assert_eq!(skeleton.len(), doc.page_count());
+        }
+        fn stats(mut values: Vec<f64>) -> (f64, f64) {
+            values.sort_by(|a, b| a.total_cmp(b));
+            let p50 = values[values.len() / 2];
+            let p95 = values[(values.len() * 95 / 100).min(values.len() - 1)];
+            (p50, p95)
+        }
+        let (all50, all95) = stats(all);
+        let (total50, total95) = stats(retained_total);
+        let (compile50, compile95) = stats(compile);
+        let (glyph50, glyph95) = stats(glyphs);
+        let (raster50, raster95) = stats(raster);
+        println!(
+            "paged_ms all_pages p50={all50:.1} p95={all95:.1} | retained_total p50={total50:.1} p95={total95:.1} | compile p50={compile50:.1} p95={compile95:.1} | glyphs p50={glyph50:.1} p95={glyph95:.1} | visible_raster p50={raster50:.1} p95={raster95:.1}"
+        );
+    }
+
+    #[test]
+    fn retained_pages_materialize_one_raster_at_a_time() {
+        let long = "lorem ipsum dolor sit amet consectetur adipiscing elit\n".repeat(200);
+        let retained =
+            RetainedPaged::compile(&long, &TransformOptions::default(), DEFAULT_TEXT_SIZE_PT)
+                .expect("compile");
+        assert!(retained.page_count() > 1);
+        let pages = retained.skeleton();
+        assert_eq!(pages.len(), retained.page_count());
+        assert_eq!(pages[0].image.width, 1, "skeleton has no full raster");
+        assert!(pages[0].width > 500, "page size is still reported");
+
+        let first = retained.page(0, 1.0).expect("page 0");
+        assert!(first.image.width > 500);
+        assert_eq!(first.image.height, first.height);
+        let second = retained.page(1, 1.0).expect("page 1");
+        assert!(second.image.width > 500);
     }
 }

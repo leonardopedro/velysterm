@@ -30,6 +30,9 @@ use typst::layout::{Frame, FrameItem};
 use crate::glyphs::{RectF, V2};
 use crate::markers::{Arg, Segment};
 
+pub mod terminal_ref;
+pub use terminal_ref::{FigureBinding, TerminalRef};
+
 /// Path scheme spliced into the document for a figure placeholder:
 /// `#image("app:fig/f0")`. A frontend's [`typst::World::file`] (see
 /// `mathed_mini::world`) resolves this scheme to
@@ -80,7 +83,8 @@ pub fn is_figure_path(path: &str) -> bool {
 }
 
 /// The `\app` statement's figure arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// `Eq` is dropped: `dx`/`dy` are finite `f32` points, and floats cannot be `Eq`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct FigureSpec {
     /// Width in logical px (== pt at zoom 1). Always > 0.
     pub w: i32,
@@ -100,12 +104,48 @@ pub struct FigureSpec {
     /// consumer splits it with whatever splitter it already uses for `--spawn`
     /// (emthin: `cli::split_command`). One splitter, one set of quoting rules.
     pub launch: Option<String>,
+    /// Horizontal offset from the in-flow figure slot, in points (parked
+    /// item: free 2D placement). `None` keeps the figure in the page flow.
+    /// The offset lives in the `\app` statement, so the document stays the
+    /// layout authority; the compositor never stores a figure position.
+    pub dx: Option<f32>,
+    /// Vertical offset from the in-flow figure slot, in points.
+    pub dy: Option<f32>,
+    /// A parsed native terminal reference, when this is a terminal figure.
+    pub terminal: Option<TerminalRef>,
+    /// A malformed or mixed binding. The rectangle stays inert; the source is
+    /// preserved so the owner can repair it.
+    pub binding_error: Option<String>,
 }
 
 impl FigureSpec {
     /// The figure's size as (w, h) logical px.
     pub fn size(&self) -> (i32, i32) {
         (self.w, self.h)
+    }
+
+    pub fn binding(&self) -> FigureBinding<'_> {
+        if let Some(error) = self.binding_error.as_deref() {
+            return FigureBinding::Invalid(error);
+        }
+        if let Some(terminal) = self.terminal.as_ref() {
+            return FigureBinding::Terminal(terminal);
+        }
+        if self.id.is_some() || self.launch.is_some() {
+            return FigureBinding::Wayland {
+                id: self.id.as_deref(),
+                launch: self.launch.as_deref(),
+            };
+        }
+        FigureBinding::Unbound
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.terminal.is_some() && self.binding_error.is_none()
+    }
+
+    pub fn is_wayland(&self) -> bool {
+        self.terminal.is_none() && self.binding_error.is_none()
     }
 }
 
@@ -196,11 +236,61 @@ pub fn app_figure_spec(extra_args: &[Arg]) -> Option<FigureSpec> {
         // `#` is never a real program here, so refuse it rather than run it.
         .filter(|cmd| !cmd.is_empty() && !cmd.starts_with('#'));
 
-    Some(FigureSpec { w, h, id, launch })
+    // `dx:` / `dy:` are named offset arguments. They are plain point values
+    // (not quoted commands), and a malformed value is ignored rather than
+    // silently moving the figure to a wrong place — the document keeps its
+    // in-flow position and the source is left untouched.
+    fn point_arg(extra_args: &[Arg], name: &str) -> Option<f32> {
+        extra_args
+            .iter()
+            .filter_map(|arg| literal(arg))
+            .filter_map(|text| text.split_once(':'))
+            .find(|(key, _)| key.trim() == name)
+            .and_then(|(_, value)| unquote(value.trim()).parse::<f32>().ok())
+            .filter(|value| value.is_finite())
+    }
+    let dx = point_arg(extra_args, "dx");
+    let dy = point_arg(extra_args, "dy");
+
+    let terminal_args: Vec<&str> = extra_args
+        .iter()
+        .filter_map(|arg| literal(arg))
+        .filter_map(|text| text.split_once(':'))
+        .filter(|(name, _)| name.trim() == "terminal")
+        .map(|(_, value)| unquote(value.trim()))
+        .collect();
+    let mut terminal = None;
+    let mut binding_error = None;
+    if terminal_args.len() > 1 {
+        binding_error = Some("terminal: duplicate `terminal:` argument".to_owned());
+    } else if let Some(text) = terminal_args.first() {
+        if id.is_some() {
+            binding_error = Some("terminal: cannot mix with a Wayland id".to_owned());
+        } else if launch.is_some() {
+            binding_error = Some("terminal: cannot mix with `launch:`".to_owned());
+        } else {
+            match TerminalRef::parse(text) {
+                Ok(reference) => terminal = Some(reference),
+                Err(error) => binding_error = Some(error),
+            }
+        }
+    }
+
+    Some(FigureSpec {
+        w,
+        h,
+        id,
+        launch,
+        dx,
+        dy,
+        terminal,
+        binding_error,
+    })
 }
 
 /// A fully-resolved figure: its stable key plus its arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// `Eq` dropped with `FigureSpec`'s finite-f32 offsets.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedFigure {
     /// The [`figure_key`] for this statement.
     pub key: String,
@@ -272,14 +362,34 @@ pub fn figure_alt_key(alt: &str) -> Option<&str> {
 /// placeholder is a slot to paint an app surface into, not artwork to
 /// crop.
 pub fn figure_markup(spec: &FigureSpec, key: &str) -> String {
-    format!(
+    let block = format!(
         "#block(breakable: false, sticky: true, inset: 0pt)[#image(\"{}\", alt: \"{}\", \
          fit: \"stretch\", width: {}pt, height: {}pt)]",
         figure_url(key),
         figure_alt(key),
         spec.w,
         spec.h,
-    )
+    );
+    match (spec.dx, spec.dy) {
+        (None, None) => block,
+        (dx, dy) => {
+            // `float: false` with the default alignment places the block at
+            // the current in-flow position plus (dx, dy). Typst pushes that
+            // group with its position baked in (identity transform), so
+            // `walk_figures` recovers the offset rect. `place` itself takes
+            // no space in flow, so an in-flow spacer of the figure's height
+            // keeps pagination and caption anchoring identical to an
+            // unplaced figure.
+            format!(
+                "#place(dx: {}pt, dy: {}pt, float: false)[{}]\n\
+                 #block(height: {}pt)[#v(0pt)]",
+                dx.unwrap_or(0.0),
+                dy.unwrap_or(0.0),
+                block,
+                spec.h,
+            )
+        }
+    }
 }
 
 /// A figure placeholder's rect within one laid-out frame.
@@ -453,6 +563,50 @@ mod tests {
         let seg = segments.iter().find(|s| s.kind.is_app()).expect("segment");
         assert_eq!(app_figure_spec(&seg.extra_args).expect("spec").launch, None);
     }
+    #[test]
+    fn dx_and_dy_named_args_are_parsed_as_points() {
+        let doc = r#"#a cap #b \app(#a, #b, 640, 400, dx: 12, dy: -7.5)"#;
+        let spec = spec_of(doc).expect("a figure");
+        assert_eq!(spec.dx, Some(12.0));
+        assert_eq!(spec.dy, Some(-7.5));
+        let plain = spec_of(r#"#a cap #b \app(#a, #b, 640, 400)"#).expect("a figure");
+        assert_eq!((plain.dx, plain.dy), (None, None));
+    }
+
+    #[test]
+    fn a_malformed_offset_is_ignored_not_applied() {
+        let doc = r#"#a cap #b \app(#a, #b, 640, 400, dx: nonsense)"#;
+        let spec = spec_of(doc).expect("a figure");
+        assert_eq!(
+            spec.dx, None,
+            "a malformed offset keeps the in-flow position"
+        );
+    }
+
+    #[test]
+    fn figure_markup_places_an_offset_figure_and_keeps_the_flow_spacer() {
+        let spec = FigureSpec {
+            w: 100,
+            h: 50,
+            dx: Some(12.0),
+            dy: Some(-7.5),
+            ..spec_of(r#"#a cap #b \app(#a, #b, 100, 50)"#).expect("a figure")
+        };
+        let markup = figure_markup(&spec, "f0");
+        assert!(
+            markup.contains("#place(dx: 12pt, dy: -7.5pt, float: false)"),
+            "{markup}"
+        );
+        assert!(
+            markup.contains("#block(height: 50pt)"),
+            "in-flow spacer: {markup}"
+        );
+        assert!(
+            markup.contains("fit: \"stretch\""),
+            "rect recovery needs stretch"
+        );
+    }
+
     /// Ids that legitimately contain a colon or a comma stay positional.
     ///
     /// `is_named_arg` is what keeps the fix from eating real ids: a binding id is
@@ -469,5 +623,79 @@ mod tests {
                 "{id} should be the binding id"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+    use crate::markers::{resolve_segments, scan};
+
+    fn spec_of(doc: &str) -> FigureSpec {
+        let scan = scan(doc);
+        resolve_segments(&scan)
+            .iter()
+            .find(|s| s.kind.is_app())
+            .and_then(|s| app_figure_spec(&s.extra_args))
+            .expect("a figure")
+    }
+
+    #[test]
+    fn a_terminal_named_arg_is_typed_and_excludes_wayland_binding() {
+        let spec = spec_of(
+            r#"#a cap #b \app(#a, #b, 640, 400, terminal: "hc://6ab09a20fd1288983dfbbac2bb349231/t3")"#,
+        );
+        assert_eq!(
+            spec.terminal,
+            Some(TerminalRef::Core {
+                core_id: "6ab09a20fd1288983dfbbac2bb349231".into(),
+                terminal: 3,
+            })
+        );
+        assert!(spec.is_terminal());
+        assert!(!spec.is_wayland());
+        assert!(matches!(spec.binding(), FigureBinding::Terminal(_)));
+    }
+
+    #[test]
+    fn mixed_or_duplicate_bindings_are_diagnosed_and_inert() {
+        let mixed = spec_of(
+            r#"#a cap #b \app(#a, #b, 640, 400, "foot", terminal: "hc://6ab09a20fd1288983dfbbac2bb349231/t3")"#,
+        );
+        assert!(!mixed.is_terminal());
+        assert!(!mixed.is_wayland());
+        assert!(mixed
+            .binding_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Wayland id"));
+        assert!(matches!(mixed.binding(), FigureBinding::Invalid(_)));
+
+        let duplicated = spec_of(
+            r#"#a cap #b \app(#a, #b, 640, 400, terminal: "hc://6ab09a20fd1288983dfbbac2bb349231/t3", terminal: "hc://6ab09a20fd1288983dfbbac2bb349231/t4")"#,
+        );
+        assert!(duplicated
+            .binding_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("duplicate"));
+
+        let malformed = spec_of(
+            r#"#a cap #b \app(#a, #b, 640, 400, terminal: "hc://6AB09A20FD1288983DFBBAC2BB349231/t3")"#,
+        );
+        assert!(!malformed.is_terminal());
+        assert!(malformed.binding_error.is_some());
+    }
+
+    #[test]
+    fn terminal_and_launch_cannot_be_mixed() {
+        let spec = spec_of(
+            r#"#a cap #b \app(#a, #b, 640, 400, launch: "foot", terminal: "hc://6ab09a20fd1288983dfbbac2bb349231/t3")"#,
+        );
+        assert!(spec
+            .binding_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("launch"));
     }
 }

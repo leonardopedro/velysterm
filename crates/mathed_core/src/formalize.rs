@@ -86,6 +86,10 @@ pub struct FormalSpec {
     /// rendered as an identity. A document that carries *no* hash is not an
     /// error — it is a step that has not been run through the kernel yet.
     pub unf_hash: Option<String>,
+    /// External proof id this step cites, from a named `proof: "id"` argument.
+    /// A frontend correlating a live verifier result against the document uses
+    /// this instead of the layout-addressed `g<stmt>` key. Absent by default.
+    pub proof_id: Option<String>,
 }
 
 impl FormalSpec {
@@ -133,23 +137,44 @@ pub fn formal_spec(extra_args: &[Arg]) -> Option<FormalSpec> {
     if cnl.is_empty() {
         return None;
     }
-    let readback = extra_args
-        .get(1)
-        .and_then(literal)
-        .map(unquote)
-        .filter(|s| !s.is_empty());
+    // A named argument (`proof: "…"`) must not be mistaken for the positional
+    // readback or hash just because it occupies that slot.
+    let positional = |index: usize| -> Option<String> {
+        let text = literal(extra_args.get(index)?)?;
+        if text.split_once(':').is_some_and(|(name, value)| {
+            !name.trim().is_empty()
+                && name
+                    .trim()
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !value.trim().is_empty()
+        }) {
+            return None;
+        }
+        Some(unquote(text))
+    };
+    let readback = positional(1).filter(|s| !s.is_empty());
 
-    let unf_hash = extra_args
-        .get(2)
-        .and_then(literal)
-        .map(unquote)
+    let unf_hash = positional(2)
         .filter(|h| !h.is_empty() && h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
         .map(|h| h.to_ascii_lowercase());
+
+    // `proof: "id"` names an external verifier record. Shape-checked the same
+    // way as `launch:`/``from:`` — a non-empty literal, quotes stripped. A
+    // marker ref is never an id, and a named arg cannot become the readback.
+    let proof_id = extra_args
+        .iter()
+        .filter_map(|arg| literal(arg))
+        .filter_map(|text| text.split_once(':'))
+        .find(|(name, _)| name.trim() == "proof")
+        .map(|(_, value)| unquote(value.trim()))
+        .filter(|id| !id.is_empty() && !id.starts_with('#'));
 
     Some(FormalSpec {
         cnl,
         readback,
         unf_hash,
+        proof_id,
     })
 }
 
@@ -419,6 +444,19 @@ mod tests {
     // ── parsing ───────────────────────────────────────────────────────────
 
     #[test]
+    fn a_proof_named_arg_names_an_external_record() {
+        let spec = formal_spec(&[lit("sort Prop"), lit("proof: \"Peano-live-66bfb078\"")]).unwrap();
+        assert_eq!(spec.cnl, "sort Prop");
+        assert_eq!(spec.proof_id.as_deref(), Some("Peano-live-66bfb078"));
+        assert_eq!(spec.readback, None, "a named arg is not the readback");
+        // A marker ref is never an external id.
+        assert_eq!(
+            formal_spec(&[lit("x"), lit("proof: #a")]).unwrap().proof_id,
+            None
+        );
+    }
+
+    #[test]
     fn a_bare_cnl_argument_parses() {
         let spec = formal_spec(&[lit("Mary sees Bob")]).unwrap();
         assert_eq!(spec.cnl, "Mary sees Bob");
@@ -516,6 +554,7 @@ mod tests {
             cnl: "#import \"evil.typ\": boom".into(),
             readback: Some("A#b".into()),
             unf_hash: None,
+            proof_id: None,
         };
         let m = block_markup(
             &spec,
@@ -553,6 +592,7 @@ mod tests {
             cnl: "Mary sees Bob".into(),
             readback: None,
             unf_hash: None,
+            proof_id: None,
         };
         let m = declared_markup(&declared);
         assert!(m.contains("·"), "no tick: {m}");
@@ -594,6 +634,7 @@ mod tests {
             cnl: "x".into(),
             readback: None,
             unf_hash: None,
+            proof_id: None,
         };
         let m = declared_markup(&spec);
         assert!(m.starts_with("#block(breakable: false"), "{m}");
