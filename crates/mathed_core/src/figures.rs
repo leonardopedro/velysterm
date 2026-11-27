@@ -82,8 +82,23 @@ pub fn is_figure_path(path: &str) -> bool {
     path.starts_with(FIGURE_URL_PREFIX)
 }
 
+/// Vertical alignment of an inline `\app(..., inline: true)` figure relative to
+/// surrounding text (analogous to Flutter's `WidgetSpan` placeholder alignment).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum InlineAlign {
+    /// Bottom of the window sits on the text baseline (`baseline: 0pt`).
+    #[default]
+    Bottom,
+    /// Window is vertically centered against surrounding text (`baseline: 50% - 0.3em`).
+    Middle,
+    /// Top of the window aligns near the text cap-height (`baseline: 100% - 0.72em`).
+    Top,
+    /// Explicit Typst baseline offset in points (positive shifts downward).
+    Baseline(f32),
+}
+
 /// The `\app` statement's figure arguments.
-// `Eq` is dropped: `dx`/`dy` are finite `f32` points, and floats cannot be `Eq`.
+// `Eq` is dropped: `dx`/`dy`/`baseline` are finite `f32` points, and floats cannot be `Eq`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FigureSpec {
     /// Width in logical px (== pt at zoom 1). Always > 0.
@@ -111,6 +126,11 @@ pub struct FigureSpec {
     pub dx: Option<f32>,
     /// Vertical offset from the in-flow figure slot, in points.
     pub dy: Option<f32>,
+    /// Flow inline inside the enclosing paragraph (`#box`) rather than as a
+    /// standalone `#block` with mandatory line breaks before and after.
+    pub inline: bool,
+    /// Vertical alignment relative to surrounding text when `inline` is true.
+    pub inline_align: InlineAlign,
     /// A parsed native terminal reference, when this is a terminal figure.
     pub terminal: Option<TerminalRef>,
     /// A malformed or mixed binding. The rectangle stays inert; the source is
@@ -252,6 +272,32 @@ pub fn app_figure_spec(extra_args: &[Arg]) -> Option<FigureSpec> {
     let dx = point_arg(extra_args, "dx");
     let dy = point_arg(extra_args, "dy");
 
+    fn named_str<'a>(extra_args: &'a [Arg], name: &str) -> Option<&'a str> {
+        extra_args
+            .iter()
+            .filter_map(|arg| match arg {
+                Arg::Literal { text, .. } => Some(text.trim()),
+                Arg::MarkerRef { .. } => None,
+            })
+            .filter_map(|text| text.split_once(':'))
+            .find(|(key, _)| key.trim() == name)
+            .map(|(_, value)| unquote(value.trim()))
+    }
+
+    let inline = named_str(extra_args, "inline")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    let inline_align = if let Some(pt) = point_arg(extra_args, "baseline") {
+        InlineAlign::Baseline(pt)
+    } else if let Some(align) = named_str(extra_args, "align") {
+        match align.to_ascii_lowercase().as_str() {
+            "middle" | "center" => InlineAlign::Middle,
+            "top" => InlineAlign::Top,
+            _ => InlineAlign::Bottom,
+        }
+    } else {
+        InlineAlign::Bottom
+    };
+
     let terminal_args: Vec<&str> = extra_args
         .iter()
         .filter_map(|arg| literal(arg))
@@ -283,6 +329,8 @@ pub fn app_figure_spec(extra_args: &[Arg]) -> Option<FigureSpec> {
         launch,
         dx,
         dy,
+        inline,
+        inline_align,
         terminal,
         binding_error,
     })
@@ -362,6 +410,31 @@ pub fn figure_alt_key(alt: &str) -> Option<&str> {
 /// placeholder is a slot to paint an app surface into, not artwork to
 /// crop.
 pub fn figure_markup(spec: &FigureSpec, key: &str) -> String {
+    if spec.inline {
+        let image = format!(
+            "#image(\"{}\", alt: \"{}\", fit: \"stretch\", width: {}pt, height: {}pt)",
+            figure_url(key),
+            figure_alt(key),
+            spec.w,
+            spec.h,
+        );
+        let baseline = match spec.inline_align {
+            InlineAlign::Bottom => "0pt".to_string(),
+            InlineAlign::Middle => "50% - 0.3em".to_string(),
+            InlineAlign::Top => "100% - 0.72em".to_string(),
+            InlineAlign::Baseline(pt) => format!("{pt}pt"),
+        };
+        let content = match (spec.dx, spec.dy) {
+            (None, None) => image,
+            (dx, dy) => format!(
+                "#move(dx: {}pt, dy: {}pt)[{}]",
+                dx.unwrap_or(0.0),
+                dy.unwrap_or(0.0),
+                image
+            ),
+        };
+        return format!("#box(baseline: {baseline}, inset: 0pt)[{content}]");
+    }
     let block = format!(
         "#block(breakable: false, sticky: true, inset: 0pt)[#image(\"{}\", alt: \"{}\", \
          fit: \"stretch\", width: {}pt, height: {}pt)]",
@@ -613,6 +686,37 @@ mod tests {
     /// matched as a glob against a client's app id, and those routinely contain
     /// `:` and `,`.
     #[test]
+    fn inline_and_align_named_args_are_parsed_and_emit_box_markup() {
+        let doc =
+            r#"Prefix #a#b \app(#a, #b, 80, 24, "clock", inline: true, align: "middle") suffix"#;
+        let spec = spec_of(doc).expect("an inline figure");
+        assert!(spec.inline);
+        assert_eq!(spec.inline_align, InlineAlign::Middle);
+        assert_eq!(spec.id.as_deref(), Some("clock"));
+        let markup = figure_markup(&spec, "f0");
+        assert!(
+            markup.starts_with("#box(baseline: 50% - 0.3em, inset: 0pt)["),
+            "{markup}"
+        );
+        assert!(
+            !markup.contains("#block"),
+            "inline figure must not emit #block: {markup}"
+        );
+
+        let explicit =
+            spec_of(r#"#a#b \app(#a, #b, 60, 18, inline: true, baseline: 6.5)"#).expect("explicit");
+        assert_eq!(explicit.inline_align, InlineAlign::Baseline(6.5));
+        assert!(figure_markup(&explicit, "f0").starts_with("#box(baseline: 6.5pt, inset: 0pt)["));
+
+        let top = spec_of(r#"#a#b \app(#a, #b, 60, 18, inline: true, align: top)"#).expect("top");
+        assert_eq!(top.inline_align, InlineAlign::Top);
+
+        let block_default = spec_of(r#"#a cap #b \app(#a, #b, 60, 18)"#).expect("block");
+        assert!(!block_default.inline);
+        assert_eq!(block_default.inline_align, InlineAlign::Bottom);
+    }
+
+    #[test]
     fn an_id_containing_a_colon_is_still_an_id() {
         for id in [r#""ns:eq""#, r#""x:y""#, r#""Smith, J.""#, r#""foot""#] {
             let doc = format!("#a cap #b \\app(#a, #b, 640, 400, {id})");
@@ -664,21 +768,25 @@ mod binding_tests {
         );
         assert!(!mixed.is_terminal());
         assert!(!mixed.is_wayland());
-        assert!(mixed
-            .binding_error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("Wayland id"));
+        assert!(
+            mixed
+                .binding_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Wayland id")
+        );
         assert!(matches!(mixed.binding(), FigureBinding::Invalid(_)));
 
         let duplicated = spec_of(
             r#"#a cap #b \app(#a, #b, 640, 400, terminal: "hc://6ab09a20fd1288983dfbbac2bb349231/t3", terminal: "hc://6ab09a20fd1288983dfbbac2bb349231/t4")"#,
         );
-        assert!(duplicated
-            .binding_error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("duplicate"));
+        assert!(
+            duplicated
+                .binding_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("duplicate")
+        );
 
         let malformed = spec_of(
             r#"#a cap #b \app(#a, #b, 640, 400, terminal: "hc://6AB09A20FD1288983DFBBAC2BB349231/t3")"#,
@@ -692,10 +800,11 @@ mod binding_tests {
         let spec = spec_of(
             r#"#a cap #b \app(#a, #b, 640, 400, launch: "foot", terminal: "hc://6ab09a20fd1288983dfbbac2bb349231/t3")"#,
         );
-        assert!(spec
-            .binding_error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("launch"));
+        assert!(
+            spec.binding_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("launch")
+        );
     }
 }

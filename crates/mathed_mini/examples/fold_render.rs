@@ -49,8 +49,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("--- expanded markup ---\n{expanded}");
     println!("--- folded markup ---\n{collapsed}");
     assert_ne!(expanded, collapsed, "fold must change the markup");
-    assert!(!collapsed.contains("image/svg"), "fold omits media children");
-    assert!(expanded.contains("image/svg"), "expanded shows media children");
+    assert!(
+        !collapsed.contains("image/svg"),
+        "fold omits media children"
+    );
+    assert!(
+        expanded.contains("image/svg"),
+        "expanded shows media children"
+    );
 
     let out_dir = "/tmp/gui-drive";
     std::fs::create_dir_all(out_dir)?;

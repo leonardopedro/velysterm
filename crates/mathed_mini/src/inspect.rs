@@ -39,9 +39,7 @@ use mathed_core::semantics::SemanticIndex;
 use mathed_core::transform::{TransformOptions, to_render_text};
 use serde_json::json;
 
-use crate::render::{
-    DEFAULT_TEXT_SIZE_PT, RenderError, doc_to_render_with, theme_prelude,
-};
+use crate::render::{DEFAULT_TEXT_SIZE_PT, RenderError, doc_to_render_with, theme_prelude};
 use crate::world::MiniWorld;
 
 /// One `\app` figure as the agent loop sees it: the document-side

@@ -6411,8 +6411,8 @@ dependencies = [
 
 [[package]]
 name = "nanoda_lib"
-version = "0.4.19"
-source = "git+https://github.com/ammkrn/nanoda_lib#3a2407216ee84a75f9e1aead6803d0578be06ae7"
+version = "0.4.32"
+source = "git+https://github.com/ammkrn/nanoda_lib?rev=0da9f98feadd3a0a2ef4b3dbcf52a298a6fef929#0da9f98feadd3a0a2ef4b3dbcf52a298a6fef929"
 dependencies = [
  "indexmap",
  "num-bigint 0.5.1",
@@ -10319,6 +10319,7 @@ dependencies = [
  "prob_kernel",
  "serde",
  "serde_json",
+ "sha2",
  "unfer_consensus",
  "unfer_data",
  "unfer_protocol",

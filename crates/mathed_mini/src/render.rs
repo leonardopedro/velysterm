@@ -3,14 +3,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use imaging::RgbaImage;
 use imaging::peniko::kurbo::Affine;
 use imaging::record::Scene;
-use imaging::RgbaImage;
 use imaging_vello_cpu::VelloCpuRenderer;
 use mathed_core::figures::FigureRect;
-use mathed_core::glyphs::{build_glyph_index, GlyphIndex};
+use mathed_core::glyphs::{GlyphIndex, build_glyph_index};
 use mathed_core::markers::{resolve_segments, scan};
-use mathed_core::transform::{to_render_text, OffsetMap, RenderOutput, TransformOptions};
+use mathed_core::transform::{OffsetMap, RenderOutput, TransformOptions, to_render_text};
 use typst::layout::{Abs, Axes, Frame, Region, Size};
 
 use crate::world::MiniWorld;
@@ -964,6 +964,8 @@ mod tests {
             launch: None,
             dx: None,
             dy: None,
+            inline: false,
+            inline_align: mathed_core::figures::InlineAlign::Bottom,
             terminal: None,
             binding_error: None,
         };
@@ -1005,6 +1007,8 @@ mod tests {
             launch: None,
             dx: None,
             dy: None,
+            inline: false,
+            inline_align: mathed_core::figures::InlineAlign::Bottom,
             terminal: None,
             binding_error: None,
         };
@@ -1049,6 +1053,151 @@ mod tests {
             "dy not applied: flow {} vs offset {}",
             at_flow.y0,
             at_offset.y0
+        );
+    }
+
+    fn text_runs_in_frame(
+        frame: &Frame,
+        offset: mathed_core::V2,
+        out: &mut Vec<(String, mathed_core::V2)>,
+    ) {
+        for (p, item) in frame.items() {
+            let pos = offset + mathed_core::V2::new(p.x.to_pt() as f32, p.y.to_pt() as f32);
+            match item {
+                typst::layout::FrameItem::Text(text) => out.push((text.text.to_string(), pos)),
+                typst::layout::FrameItem::Group(group) => {
+                    text_runs_in_frame(&group.frame, pos, out)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn layout_transformed(
+        doc_text: &str,
+        page_width_pt: f32,
+    ) -> (
+        Frame,
+        Vec<mathed_core::FigureRect>,
+        Vec<(String, mathed_core::V2)>,
+    ) {
+        let scan = mathed_core::markers::scan(doc_text);
+        let segs = mathed_core::markers::resolve_segments(&scan);
+        let transformed = mathed_core::transform::to_render_text(
+            doc_text,
+            &scan,
+            &segs,
+            &mathed_core::TransformOptions::default(),
+        );
+        let markup = format!(
+            "{}#set page(width: {page_width_pt}pt, height: 400pt, margin: 16pt)\n{}",
+            theme_prelude(DEFAULT_TEXT_SIZE_PT),
+            transformed.text
+        );
+        let world = MiniWorld::new(markup);
+        let doc = typst::compile::<typst_layout::PagedDocument>(&world)
+            .output
+            .expect("compile inline document");
+        let frame = doc.pages().first().expect("first page").frame.clone();
+        let figs = mathed_core::figures::figures_in_frame(&frame);
+        let mut runs = Vec::new();
+        text_runs_in_frame(&frame, mathed_core::V2::ZERO, &mut runs);
+        (frame, figs, runs)
+    }
+
+    #[test]
+    fn inline_figure_flows_mid_paragraph_without_line_break() {
+        let doc = r#"Prefix #1#2 \app(#1, #2, 60, 20, "pill", inline: true) suffix"#;
+        let (_frame, figs, runs) = layout_transformed(doc, 360.0);
+        assert_eq!(figs.len(), 1);
+        let fig = &figs[0].rect;
+        assert!((fig.x1 - fig.x0 - 60.0).abs() < 0.1);
+        assert!((fig.y1 - fig.y0 - 20.0).abs() < 0.1);
+        let prefix = runs
+            .iter()
+            .find(|(t, _)| t.contains("Prefix"))
+            .expect("Prefix run");
+        let suffix = runs
+            .iter()
+            .find(|(t, _)| t.contains("suffix"))
+            .expect("suffix run");
+        assert!(
+            fig.x0 > prefix.1.x + 10.0,
+            "inline figure {fig:?} should follow Prefix {:?}",
+            prefix.1
+        );
+        assert!(
+            suffix.1.x > fig.x1 - 1.0,
+            "suffix {:?} should sit to the right of figure {fig:?}",
+            suffix.1
+        );
+        assert!(
+            (prefix.1.y - suffix.1.y).abs() < 1.0,
+            "Prefix and suffix share a line"
+        );
+    }
+
+    #[test]
+    fn inline_figure_wraps_automatically_and_expands_line_height() {
+        let short_doc = r#"Word #1#2 \app(#1, #2, 60, 44, "pill", inline: true) next
+SECONDLINE"#;
+        let long_doc = r#"Word word word word word word word #1#2 \app(#1, #2, 60, 44, "pill", inline: true) next
+SECONDLINE"#;
+        let (_f1, figs1, runs1) = layout_transformed(short_doc, 180.0);
+        let (_f2, figs2, _runs2) = layout_transformed(long_doc, 180.0);
+        assert!(
+            figs2[0].rect.y0 > figs1[0].rect.y0 + 10.0,
+            "wrapped onto next line: {} vs {}",
+            figs2[0].rect.y0,
+            figs1[0].rect.y0
+        );
+        let second_line = runs1
+            .iter()
+            .find(|(t, _)| t.contains("SECONDLINE"))
+            .expect("second line");
+        assert!(
+            second_line.1.y >= figs1[0].rect.y1,
+            "line height expands to clear tall inline figure: {} vs {}",
+            second_line.1.y,
+            figs1[0].rect.y1
+        );
+    }
+
+    #[test]
+    fn inline_figure_alignment_shifts_vertical_position() {
+        let bottom_doc =
+            r#"Line #1#2 \app(#1, #2, 60, 24, "a", inline: true, align: "bottom") end"#;
+        let middle_doc =
+            r#"Line #1#2 \app(#1, #2, 60, 24, "a", inline: true, align: "middle") end"#;
+        let top_doc = r#"Line #1#2 \app(#1, #2, 60, 24, "a", inline: true, align: "top") end"#;
+        let (_, fb, rb) = layout_transformed(bottom_doc, 320.0);
+        let (_, fm, rm) = layout_transformed(middle_doc, 320.0);
+        let (_, ft, rt) = layout_transformed(top_doc, 320.0);
+        let text_y = |runs: &[(String, mathed_core::V2)]| {
+            runs.iter()
+                .find(|(t, _)| t.contains("Line"))
+                .expect("Line text run")
+                .1
+                .y
+        };
+        // Surrounding text baseline shifts relative to the 24pt inline window box:
+        // bottom puts text baseline at the box bottom (highest y), middle centers it,
+        // and top puts the text near the box top (lowest y).
+        assert!(
+            text_y(&rb) > text_y(&rm),
+            "bottom vs middle text baseline: {} vs {} (boxes {:?} / {:?})",
+            text_y(&rb),
+            text_y(&rm),
+            fb[0].rect,
+            fm[0].rect
+        );
+        assert!(
+            text_y(&rm) > text_y(&rt),
+            "middle vs top text baseline: {} vs {} (boxes {:?} / {:?})",
+            text_y(&rm),
+            text_y(&rt),
+            fm[0].rect,
+            ft[0].rect
         );
     }
 
